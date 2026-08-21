@@ -1,0 +1,299 @@
+import io
+import logging
+import sqlite3
+import os
+import google.generativeai as genai
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
+
+# ----------------- تنظیمات اصلی ----------------- #
+TELEGRAM_TOKEN = "8694273110:AAF2jCzQod3eCMDa_z2PICEhJNmB6wnCPb0"
+GEMINI_API_KEY = "AQ.Ab8RN6kHFnnRYvKl9ZT7opXZE4Qwxc5PqwmY_k54kVivMNqZQ"
+ADMIN_ID = 1014795396
+
+genai.configure(api_key=GEMINI_API_KEY)
+
+SYSTEM_INSTRUCTION = (
+    "تو یک دستیار هوشمند، متخصص و خوش‌اخلاق هستی. پاسخ‌ها را روان و دقیق بنویس."
+)
+
+BROADCAST_STATE = 1
+
+# ----------------- دیتابیس ----------------- #
+def init_db():
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)
+    """)
+    cursor.execute("""
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('forced_join', '0')
+    """)
+    cursor.execute("""
+        INSERT OR IGNORE INTO settings (key, value) VALUES ('channel', '')
+    """)
+    conn.commit()
+    conn.close()
+
+def add_user(user_id):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR IGNORE INTO users VALUES (?)", (user_id,))
+    conn.commit()
+    conn.close()
+
+def get_setting(key, default=""):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else default
+
+def set_setting(key, value):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+    conn.commit()
+    conn.close()
+
+def get_stats():
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT COUNT(*) FROM users")
+    count = cursor.fetchone()[0]
+    conn.close()
+    return count
+
+def get_all_users():
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id FROM users")
+    users = [row[0] for row in cursor.fetchall()]
+    conn.close()
+    return users
+
+# ----------------- بررسی عضویت اجباری ----------------- #
+async def is_member(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    is_enabled = get_setting("forced_join", "0") == "1"
+    channel = get_setting("channel", "")
+    if not is_enabled or not channel:
+        return True
+    try:
+        member = await context.bot.get_chat_member(chat_id=channel, user_id=user_id)
+        return member.status in ["creator", "administrator", "member"]
+    except Exception:
+        return True
+
+def get_join_keyboard():
+    channel = get_setting("channel", "")
+    url = f"https://t.me/{channel.replace('@', '')}" if channel else ""
+    keyboard = [
+        [InlineKeyboardButton("عضویت در کانال", url=url)],
+        [InlineKeyboardButton("بررسی عضویت 🔄", callback_data="check_join")]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+# ----------------- دستورات و منوها ----------------- #
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    add_user(user_id)
+
+    if not await is_member(user_id, context):
+        await update.message.reply_text(
+            "⚠️ برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید:",
+            reply_markup=get_join_keyboard(),
+        )
+        return
+
+    if user_id == ADMIN_ID:
+        keyboard = [
+            ["📊 آمار ربات", "📢 ارسال همگانی"],
+            ["⚙️ تنظیمات عضویت اجباری"]
+        ]
+        reply_markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+        await update.message.reply_text("سلام مدیر عزیز! پنل مدیریتی مجزا آماده است.", reply_markup=reply_markup)
+    else:
+        await update.message.reply_text("سلام! خوش آمدید. متن، عکس، فیلم یا فایل صوتی خود را بفرستید تا پاسخ دهم.")
+
+async def check_join_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+
+    if await is_member(user_id, context):
+        await query.delete_message()
+        await context.bot.send_message(chat_id=user_id, text="عضویت شما تایید شد! حالا می‌توانید پیام خود را بفرستید.")
+    else:
+        await query.answer("هنوز در کانال عضو نشده‌اید!", show_alert=True)
+
+# ----------------- دکمه‌های پنل مدیریت ----------------- #
+def get_forced_join_settings_keyboard():
+    status = get_setting("forced_join", "0")
+    status_text = "🟢 روشن (فعال)" if status == "1" else "🔴 خاموش (غیرفعال)"
+    keyboard = [
+        [InlineKeyboardButton(f"وضعیت فعلی: {status_text}", callback_data="toggle_forced_join")]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+async def admin_buttons_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id != ADMIN_ID:
+        return
+
+    text = update.message.text
+    if text == "📊 آمار ربات":
+        count = get_stats()
+        await update.message.reply_text(f"📊 آمار ربات:\n\nتعداد کل کاربران: {count} نفر", parse_mode="Markdown")
+    
+    elif text == "⚙️ تنظیمات عضویت اجباری":
+        await update.message.reply_text("برای فعال یا غیرفعال‌سازی قفل کانال روی دکمه زیر بزنید:", reply_markup=get_forced_join_settings_keyboard())
+
+    elif text == "📢 ارسال همگانی":
+        await update.message.reply_text("لطفاً پیامی که می‌خواهید به تمام کاربران ارسال شود را بفرستید (یا جهت انصراف /cancel را بزنید):")
+        return BROADCAST_STATE
+
+async def toggle_forced_join_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query.from_user.id != ADMIN_ID:
+        return
+    current = get_setting("forced_join", "0")
+    new_value = "1" if current == "0" else "0"
+    set_setting("forced_join", new_value)
+    status_text = "🟢 روشن (فعال)" if new_value == "1" else "🔴 خاموش (غیرفعال)"
+    await query.answer(f"وضعیت عضویت اجباری به {status_text} تغییر کرد")
+    await query.edit_message_reply_markup(reply_markup=get_forced_join_settings_keyboard())
+
+async def receive_broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return ConversationHandler.END
+
+    broadcast_msg = update.message
+    users = get_all_users()
+    success, failed = 0, 0
+
+    await update.message.reply_text("⏳ در حال ارسال پیام به کاربران...")
+
+    for uid in users:
+        try:
+            await context.bot.copy_message(chat_id=uid, from_chat_id=broadcast_msg.chat_id, message_id=broadcast_msg.message_id)
+            success += 1
+        except Exception:
+            failed += 1
+
+    await update.message.reply_text(f"همگانی پایان یافت ✅\nموفق: `{success}`\nناموفق (بلاک): `{failed}`", parse_mode="Markdown")
+    return ConversationHandler.END
+
+async def cancel_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("عملیات ارسال همگانی لغو شد.")
+    return ConversationHandler.END
+
+# ----------------- پاسخ‌گویی هوشمند (متن، عکس، فیلم، صوت) ----------------- #
+async def handle_ai_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    add_user(user_id)
+
+    if not await is_member(user_id, context):
+        await update.message.reply_text("⚠️ برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید:", reply_markup=get_join_keyboard())
+        return
+
+    user_text = update.message.text
+    try:
+        model = genai.GenerativeModel("gemini-2.5-flash", system_instruction=SYSTEM_INSTRUCTION)
+        response = model.generate_content(user_text)
+        await update.message.reply_text(response.text)
+    except Exception as e:
+        await update.message.reply_text("متاسفانه خطایی در دریافت پاسخ رخ داد.")
+
+async def handle_ai_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    add_user(user_id)
+
+    if not await is_member(user_id, context):
+        await update.message.reply_text("⚠️ برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید:", reply_markup=get_join_keyboard())
+        return
+
+    msg = await update.message.reply_text("⏳ در حال پردازش فایل و دریافت پاسخ از هوش مصنوعی...")
+
+    try:
+        file_obj = None
+        caption = update.message.caption or "این فایل را بررسی و توضیح بده."
+
+        if update.message.photo:
+            file_obj = await update.message.photo[-1].get_file()
+            ext = ".jpg"
+            mime = "image/jpeg"
+        elif update.message.video:
+            file_obj = await update.message.video.get_file()
+            ext = ".mp4"
+            mime = "video/mp4"
+        elif update.message.audio or update.message.voice:
+            media = update.message.audio or update.message.voice
+            file_obj = await media.get_file()
+            ext = ".mp3"
+            mime = "audio/mp3"
+
+        if file_obj:
+            file_path = f"temp_{user_id}{ext}"
+            await file_obj.download_to_drive(file_path)
+
+            uploaded_file = genai.upload_file(file_path, mime_type=mime)
+            model = genai.GenerativeModel("gemini-2.5-flash", system_instruction=SYSTEM_INSTRUCTION)
+            response = model.generate_content([uploaded_file, caption])
+
+            await msg.edit_text(response.text)
+
+            # پاکسازی فایل موقت
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            try:
+                genai.delete_file(uploaded_file.name)
+            except Exception:
+                pass
+    except Exception as e:
+        await msg.edit_text("متاسفانه خطایی در پردازش فایل رخ داد.")
+
+# ----------------- اجرای ربات ----------------- #
+def main():
+    init_db()
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+
+    broadcast_handler = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^📢 ارسال همگانی$"), admin_buttons_handler)],
+        states={
+            BROADCAST_STATE: [MessageHandler(filters.ALL & ~filters.COMMAND, receive_broadcast_message)]
+        },
+        fallbacks=[CommandHandler("cancel", cancel_broadcast)]
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(check_join_callback, pattern="^check_join$"))
+    app.add_handler(CallbackQueryHandler(toggle_forced_join_callback, pattern="^toggle_forced_join$"))
+    app.add_handler(broadcast_handler)
+    app.add_handler(MessageHandler(filters.Regex("^(📊 آمار ربات|⚙️ تنظیمات عضویت اجباری)$"), admin_buttons_handler))
+    
+    # هندلرهای رسانه و متن
+    app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.AUDIO | filters.VOICE, handle_ai_media))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_message))
+
+    print("ربات با تمامی قابلیت‌ها فعال شد...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
